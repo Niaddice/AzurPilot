@@ -479,6 +479,9 @@ def start_ocr_server_process(port=22268):
     """
     global process
     if not alive():
+        from module.logger import repair_broken_std_streams
+
+        repair_broken_std_streams()
         process = multiprocessing.Process(target=start_ocr_server, args=(port,))
         process.start()
 

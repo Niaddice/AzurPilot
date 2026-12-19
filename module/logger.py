@@ -20,6 +20,7 @@
 """
 
 import datetime
+import errno
 import io
 import json
 import logging
@@ -59,6 +60,117 @@ logging.raiseExceptions = True  # 设为 True 可在控制台看到编码错误
 
 # 移除 HTTP 关键字（GET、POST 等）避免日志高亮误判
 RichHandler.KEYWORDS = []
+
+
+_BROKEN_STREAM_ERRNOS = frozenset(
+    code
+    for code in (
+        errno.EIO,
+        errno.EPIPE,
+        errno.EBADF,
+        getattr(errno, 'ENXIO', None),
+    )
+    if code is not None
+)
+_std_stream_repair_lock = threading.Lock()
+
+
+def _is_broken_stream_error(exc: OSError) -> bool:
+    """判断 OSError 是否来自已断开或失效的标准输出/终端流。"""
+    if isinstance(exc, BrokenPipeError):
+        return True
+    if exc.errno in _BROKEN_STREAM_ERRNOS:
+        return True
+    if os.name == 'nt' and getattr(exc, 'winerror', None) in (6, 109, 232):
+        return True
+    return False
+
+
+def _stream_is_broken(stream) -> tuple[bool, int | None]:
+    """检测标准流是否已失效（例如控制终端 PTY 关闭导致的 EIO）。"""
+    fd: int | None = None
+    try:
+        fd = stream.fileno()
+    except (AttributeError, ValueError, io.UnsupportedOperation):
+        fd = None
+    except OSError as exc:
+        if _is_broken_stream_error(exc):
+            return True, None
+        raise
+
+    try:
+        stream.flush()
+    except (AttributeError, ValueError):
+        return False, fd
+    except OSError as exc:
+        if _is_broken_stream_error(exc):
+            return True, fd
+        raise
+
+    # 缓冲区为空时 flush() 不会发起 write() 系统调用；
+    # 在 POSIX 上用 0 字节写入探测底层 fd，避免把已失效的 PTY 遗传给子进程。
+    if os.name != 'nt' and fd is not None and fd >= 0:
+        try:
+            os.write(fd, b'')
+        except OSError as exc:
+            if _is_broken_stream_error(exc):
+                return True, fd
+    return False, fd
+
+
+def _redirect_fd_to_devnull(fd: int) -> None:
+    """将指定 OS 文件描述符重定向到 os.devnull。"""
+    devnull_fd = os.open(os.devnull, os.O_WRONLY)
+    try:
+        if devnull_fd != fd:
+            os.dup2(devnull_fd, fd)
+    finally:
+        if devnull_fd != fd:
+            os.close(devnull_fd)
+
+
+def repair_broken_std_streams() -> list[str]:
+    """检测并修复已失效的 sys.stdout / sys.stderr。
+
+    当启动进程的终端/PTY 关闭后，写入或刷新标准流会持续抛出 EIO，导致
+    ``multiprocessing.Process.start()`` 内部的 ``_flush_std_streams()`` 与控制台日志失败。
+    将失效的标准 fd 重定向到 ``os.devnull`` 后，当前进程与后续子进程均可恢复正常。
+
+    Returns:
+        list[str]: 本次被修复的标准流名称列表（如 ``['stdout', 'stderr']``）。
+    """
+    repaired: list[str] = []
+    with _std_stream_repair_lock:
+        for name, expected_fd in (('stdout', 1), ('stderr', 2)):
+            stream = getattr(sys, name, None)
+            if stream is None:
+                continue
+            broken, fd = _stream_is_broken(stream)
+            if not broken:
+                continue
+            if fd == expected_fd:
+                _redirect_fd_to_devnull(expected_fd)
+                try:
+                    stream.flush()
+                    repaired.append(name)
+                    continue
+                except OSError as exc:
+                    if not _is_broken_stream_error(exc):
+                        raise
+            setattr(sys, name, open(os.devnull, 'w', encoding='utf-8'))
+            repaired.append(name)
+    return repaired
+
+
+class _ConsoleRichHandler(RichHandler):
+    """控制台 Rich 日志处理器，在底层终端流失效时自动重定向到空设备。"""
+
+    def handleError(self, record: logging.LogRecord) -> None:
+        _, exc, _ = sys.exc_info()
+        if isinstance(exc, OSError) and _is_broken_stream_error(exc):
+            repair_broken_std_streams()
+            return
+        super().handleError(record)
 
 
 class RichFileHandler(RichHandler):
@@ -439,7 +551,7 @@ web_formatter = logging.Formatter(
 
 # 添加 Rich 控制台日志处理器
 stdout_console = console = Console()
-console_hdlr = RichHandler(
+console_hdlr = _ConsoleRichHandler(
     show_path=False,
     show_time=False,
     rich_tracebacks=True,
@@ -627,8 +739,15 @@ def print(*objects: ConsoleRenderable, **kwargs):
         if isinstance(hdlr, RichRenderableHandler):
             for renderable in _get_renderables(hdlr.console, *objects, **kwargs):
                 hdlr._func(renderable)
-        elif isinstance(hdlr, RichHandler):
+        elif isinstance(hdlr, RichFileHandler):
             hdlr.console.print(*objects)
+        elif isinstance(hdlr, RichHandler):
+            try:
+                hdlr.console.print(*objects)
+            except OSError as exc:
+                if not _is_broken_stream_error(exc):
+                    raise
+                repair_broken_std_streams()
         elif isinstance(hdlr, RichTimedRotatingHandler):
             hdlr.print(*objects, **kwargs)
 

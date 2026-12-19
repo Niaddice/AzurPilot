@@ -51,7 +51,7 @@ from deploy.uv import (
 # spawn 会在每个子进程里重放入口。SyncManager 只中转数据，不应加载
 # module.runtime 的日志初始化、Rich 和部署配置；WebUI 在 func 内按需导入。
 if __name__ != "__mp_main__":
-    from module.logger import get_log_file_path, logger
+    from module.logger import get_log_file_path, logger, repair_broken_std_streams
     from module.runtime import worker_registry
     from module.runtime.process_control import pid_exists, stop_process, stop_process_tree
     from module.runtime.setting import (
@@ -761,6 +761,7 @@ def _start_dependency_sync_service():
         daemon=True,
         name="dependency-sync",
     )
+    repair_broken_std_streams()
     process.start()
     logger.info(f"[GUI] 依赖同步服务已启动 (PID: {process.pid})")
     return process, request_queue, response_queue
@@ -1023,6 +1024,7 @@ def _start_frontend_dev():
     command = prepare_frontend_dev()
     process = Process(target=run_frontend_dev, args=(command, backend), name='frontend-dev')
     try:
+        repair_broken_std_streams()
         process.start()
         deadline = time.monotonic() + WEBUI_READY_TIMEOUT
         while process.is_alive() and time.monotonic() < deadline:
@@ -1137,6 +1139,7 @@ def run_webui_supervisor(watch_sources: bool = False) -> int:
                     args=(event, dependency_sync_event, ready_event),
                     name="gui",
                 )
+                repair_broken_std_streams()
                 process.start()
             except Exception as exc:
                 _stop_webui_process_tree(process)

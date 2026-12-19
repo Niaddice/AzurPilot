@@ -130,6 +130,9 @@ def run_device(operation, instance, params=None):
         process = multiprocessing.get_context('spawn').Process(
             target=execute, args=(operation, instance, params or {}, str(result_path)),
             name='mcp-device')
+        from module.logger import repair_broken_std_streams
+
+        repair_broken_std_streams()
         process.start()
         try:
             process.join(DEVICE_TIMEOUTS[operation])

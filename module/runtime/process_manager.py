@@ -19,7 +19,7 @@ from rich.console import ConsoleRenderable
 from rich.text import Text
 
 from module.config.utils import DEFAULT_CONFIG_NAME
-from module.logger import logger, set_console_logger, set_file_logger, set_func_logger
+from module.logger import logger, repair_broken_std_streams, set_console_logger, set_file_logger, set_func_logger
 from module.runtime.process_control import is_process_alive, stop_process, stop_process_tree
 from module.runtime.setting import State
 from module.runtime.worker_events import ExitEvent, TaskEvent, WorkerResult
@@ -259,6 +259,11 @@ class ProcessManager:
                     )
                     self._process = process
                     try:
+                        repaired = repair_broken_std_streams()
+                        if repaired:
+                            logger.warning(
+                                f"[{self.config_name}] 检测到失效标准流 {repaired}，已重定向至空设备后继续启动子进程"
+                            )
                         process.start()
                         self._register_process(process.pid)
                     except Exception:
@@ -395,6 +400,11 @@ class ProcessManager:
             args=(self.config_name,),
         )
         try:
+            repaired = repair_broken_std_streams()
+            if repaired:
+                logger.warning(
+                    f"[{self.config_name}] 检测到失效标准流 {repaired}，已重定向至空设备后继续启动停止收尾进程"
+                )
             process.start()
         except Exception:
             logger.exception(f"[{self.config_name}] 启动停止收尾进程失败")
